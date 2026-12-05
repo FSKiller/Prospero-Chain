@@ -2,6 +2,8 @@
 
 **Prospero Chain** is an experimental PlayStation 5 homebrew source port of *Astral Chain*. It statically recompiles the Nintendo Switch game code for the PS5 and runs the game through a native runtime and Vulkan translation layer.
 
+This project is a PS5 port of [Astral Chain Recomp](https://github.com/captainj-sparrow/astral-chain-pc-recomp), the original PC recompilation by [@captainj-sparrow](https://github.com/captainj-sparrow). The PC project provides the recompilation pipeline and runtime that this port adapts for the PS5.
+
 > [!IMPORTANT]
 > This repository contains source code and a clean PS5 setup shell. It does not include game files, console keys, the PS5 SDK, a shader cache, or a playable built title. You need your own legally obtained *Astral Chain* base game (1.0.0) and update (1.0.1), dumped from your own console. The private title you build contains game data; keep it private and do not distribute it.
 
@@ -42,7 +44,7 @@ Logs, settings, mods, and shader data belong under `/data/AstralChain/`. The ins
 
 ## Credits and licenses
 
-This port builds on the [TotK Recomp](https://github.com/valentderah/totk-pc-recomp) pipeline and work from other open-source projects. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) records their sources and licenses. Thanks to [@capibawa](https://github.com/capibawa) for contributions to performance, timing, visuals, HDR, and upscaling.
+Original PC recompilation: [Astral Chain Recomp by @captainj-sparrow](https://github.com/captainj-sparrow/astral-chain-pc-recomp). This PS5 port adapts that project, which builds on the [TotK Recomp](https://github.com/valentderah/totk-pc-recomp) pipeline and work from other open-source projects. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) records their sources and licenses. Thanks to [@capibawa](https://github.com/capibawa) for contributions to performance, timing, visuals, HDR, and upscaling.
 
 Most project code is under the [MIT License](LICENSE). PS5 files marked `SPDX-License-Identifier: GPL-3.0-or-later` retain that license; its text is in [LICENSE-GPL-3.0](LICENSE-GPL-3.0). Third-party code retains its own terms. None of these licenses grants rights to the game.
 
