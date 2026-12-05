@@ -1,0 +1,16 @@
+Prospero Chain PS5 setup
+=======================
+
+This store package installs only a clean setup shell. It contains no Astral
+Chain game data or game-derived code. Launching it shows a setup reminder.
+
+To play, follow https://github.com/FSKiller/Prospero-Chain/blob/main/docs/building-ps5.md
+on a PC with your own dumped Astral Chain 1.0.0 base and 1.0.1 update.
+The private build creates build/ps5/release/PPSA99813/. Stop the title and copy
+the contents of that folder into /data/homebrew/PPSA99813/ on your PS5,
+including the owner-built eboot.bin. Copying these files replaces the setup
+shell and adds the required game files. Never distribute the private folder.
+
+Logs, settings, mods and shader data go in /data/AstralChain/. Updates from the
+store may replace eboot.bin with the clean setup shell; after an update, rebuild
+and recopy your private title from the matching source version.

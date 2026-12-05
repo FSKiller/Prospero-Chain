@@ -3,13 +3,19 @@
 **Prospero Chain** is an experimental PlayStation 5 homebrew source port of *Astral Chain*. It statically recompiles the Nintendo Switch game code for the PS5 and runs the game through a native runtime and Vulkan translation layer.
 
 > [!IMPORTANT]
-> This repository contains source code only. It does not include game files, console keys, the PS5 SDK, a shader cache, or a built PS5 title. You need your own legally obtained *Astral Chain* base game (1.0.0) and update (1.0.1), dumped from your own console. The title you build contains game data; keep it private and do not distribute it.
+> This repository contains source code and a clean PS5 setup shell. It does not include game files, console keys, the PS5 SDK, a shader cache, or a playable built title. You need your own legally obtained *Astral Chain* base game (1.0.0) and update (1.0.1), dumped from your own console. The private title you build contains game data; keep it private and do not distribute it.
 
 ## Status
 
 The PS5 port reaches gameplay on a real console. Controller input, audio, settings, and character-name entry work. A clean source build was deployed and ran for roughly three minutes without a crash or reported shader failure. Performance varies by scene and resolution: busy city areas can drop below 60 FPS, and uncached shader variants may still cause stutter. Frame generation was removed after visual instability; the FSR 3 upscaler is a separate feature.
 
 This is an experimental homebrew port, not a finished or officially supported PS5 release.
+
+## Install the clean store package
+
+The [PS5 store release](https://github.com/FSKiller/Prospero-Chain/releases) is a small, native setup shell. Its ZIP contains `PPSA99813/eboot.bin`, `sce_sys/`, `sce_module/`, and `SETUP.txt`; it does not play the game by itself. Copy the extracted `PPSA99813/` folder to `/data/homebrew/` on a jailbroken PS5. Launching the shell displays the next step.
+
+To play, complete the private PC build below, stop the title, then copy everything from `build/ps5/release/PPSA99813/` into `/data/homebrew/PPSA99813/`. This replaces the shell eboot and adds the owner-built code and game files. A later store update may replace the eboot with the clean shell again; rebuild and copy the matching private output after updating. See [store installation details](docs/store-install.md).
 
 ## Build for PS5
 
