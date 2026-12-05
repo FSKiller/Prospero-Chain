@@ -1,0 +1,932 @@
+// astralchain.exe entry: reserves the guest address space, parses the command line and runs one mode.
+//
+//   astralchain.exe [--exefs DIR] [--romfs DIR] [--profile DIR] <mode>
+//     --selftest        layout, dispatch table and host-function registry; needs no game files
+//     --probe-mods      the mods folder scan, order and switches (mods.c); needs no game files
+//     --probe-loader    load and relocate the modules, check them against the measured 1.2.1 values
+//     --probe-kernel, --probe-ipc, --probe-services, --probe-fs    host probes
+//     --probe-dpi       the process DPI awareness (per-monitor v2) and the primary monitor's size; no game files
+//     --probe-gfx-abi   NVN object layouts against nvn.h's reserved sizes; needs no game files
+//     --probe-nvn, --probe-nvn-tex, --probe-window, --probe-shader, --probe-vkmem, --probe-vkexec    graphics probes
+//     --probe-astc      the compute ASTC decoder against astc_decode_ldr; needs no game files
+//     --probe-xess      Intel XeSS (vk_xess.c) once on synthetic images; passes when libxess.dll is absent
+//     --probe-latency   the low-latency back end (vk_lowlat.c) on a synthetic 60 Hz game, without a window
+//     --boot            run the game to the first NVN call
+//     --seconds S       run the game (implies --boot's start-up) until the world clock (game time since the loaded
+//                       save's first frame) passed S seconds, then exit 0 at that present
+//     --shot PNG        with --seconds: save that frame; env AC_GPU=null|vulkan selects the back end
+//     (no mode)         run the game
+//
+// Also here: the runtime services the generated code calls besides rt_dispatch and rt_svc (rt_brk, rt_udf,
+// rt_ticks, the function profiler hook), logging, SHA-256, and the crash reporter (a vectored exception handler that
+// names the lifted function, the guest registers and the guest frame-pointer chain).
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__PROSPERO__) && (defined(ASTRAL_PS5_BOOT_STAGE) || defined(ASTRAL_PS5_MEM_STAGE))
+#include <unistd.h>
+typedef struct { char prefix[45]; char message[3075]; } Ps5StageNotice;
+extern int sceKernelSendNotificationRequest(int, Ps5StageNotice *, size_t, int);
+extern int sceSystemServiceLoadExec(const char *, const char *const *);
+#endif
+
+#if defined(__PROSPERO__) && defined(ASTRAL_PS5_MEM_STAGE)
+#ifdef ASTRAL_PS5_GUEST_STAGE
+#define PS5_MEM_STAGE_LOG "/data/AstralChain/logs/astral_guest_stage.txt"
+#elif defined(ASTRAL_PS5_ROMFS_STAGE)
+#define PS5_MEM_STAGE_LOG "/data/astral_romfs_stage.txt"
+#elif defined(ASTRAL_PS5_PREBOOT_STAGE)
+#define PS5_MEM_STAGE_LOG "/data/astral_preboot_stage.txt"
+#elif defined(ASTRAL_PS5_DISPATCH_STAGE)
+#define PS5_MEM_STAGE_LOG "/data/astral_dispatch_stage.txt"
+#elif defined(ASTRAL_PS5_LOADER_STAGE)
+#define PS5_MEM_STAGE_LOG "/data/astral_loader_stage.txt"
+#elif defined(ASTRAL_PS5_FILE_STAGE)
+#define PS5_MEM_STAGE_LOG "/data/astral_file_stage.txt"
+#elif defined(ASTRAL_PS5_ALIAS_TOUCH_STAGE)
+#define PS5_MEM_STAGE_LOG "/data/astral_alias_touch.txt"
+#elif defined(ASTRAL_PS5_SPARSE_STAGE)
+#define PS5_MEM_STAGE_LOG "/data/astral_sparse_stage.txt"
+#else
+#define PS5_MEM_STAGE_LOG "/data/astral_mem_stage.txt"
+#endif
+static FILE *ps5_stage_log_open(const char *mode) {
+    FILE *log = fopen(PS5_MEM_STAGE_LOG, mode);
+    return log;
+}
+void astral_ps5_mem_stage_note(const char *message) {
+    Ps5StageNotice notice = {0};
+    snprintf(notice.message, sizeof notice.message, "Astral memory: %s", message);
+#ifndef ASTRAL_PS5_GUEST_STAGE
+    sceKernelSendNotificationRequest(0, &notice, sizeof notice, 0);
+#endif
+    FILE *log = ps5_stage_log_open("a");
+    if (log) {
+        fprintf(log, "%s\n", notice.message);
+        fflush(log);
+        fsync(fileno(log));
+        fclose(log);
+    }
+}
+
+#ifdef ASTRAL_PS5_GUEST_STAGE
+void astral_ps5_guest_trace_file(const char *message) {
+    FILE *log = ps5_stage_log_open("a");
+    if (!log) return;
+    fprintf(log, "Astral memory: %s\n", message);
+    // fclose flushes the line. Syncing every perf line to storage stalls the
+    // render thread during the once-per-second telemetry burst.
+    fclose(log);
+}
+
+// Preparation happens before the game can render its own progress screen.
+// Keep the usual debug notifications off; only show this user-requested status.
+void astral_ps5_shader_preparation_notice(unsigned percent, int finished) {
+    Ps5StageNotice notice = {0};
+    if (finished == 1)
+        snprintf(notice.message, sizeof notice.message, "Astral Chain: Shaders ready. Starting game.");
+    else if (finished == 2)
+        snprintf(notice.message, sizeof notice.message, "Astral Chain: Shader preparation incomplete. Starting game.");
+    else
+        snprintf(notice.message, sizeof notice.message, "Astral Chain: Compiling shaders %u%%", percent);
+    sceKernelSendNotificationRequest(0, &notice, sizeof notice, 0);
+    astral_ps5_guest_trace_file(notice.message);
+}
+#endif
+
+_Noreturn void astral_ps5_mem_stage_exit(void) {
+    sleep(2);
+    sceSystemServiceLoadExec("exit", NULL);
+    for (;;) sleep(1);
+}
+#endif
+
+#include "cfg.h"
+#include "host.h"
+#include "platform/platform.h"
+#include "sha256.h"
+#if defined(ASTRAL_PS5_ROMFS_STAGE) || defined(ASTRAL_PS5_GUEST_STAGE)
+#include "fs.h"
+#include "layout.h"
+#endif
+
+#define MAX_MODULES 16
+
+// ---- logging, tracing, hashing
+unsigned rt_trace;
+
+// Log file. A game run whose stderr is not a file already (started from Explorer, a shortcut or a console) also
+// writes its log to logs\astralchain.log next to astralchain.exe, so a player has one to attach to a report; run_game.py and
+// `2> file` keep their own file. Each start moves the earlier logs to totk.1.log .. totk.4.log. A file stops at 64 MiB
+// (AC_TRACE can write that much). Lines from before log_open wait in a static buffer: mem_init runs first so that
+// nothing else lands in the guest address space, and an earlier open would put the CRT's heap there.
+#define LOG_KEEP 5
+#define LOG_CAP (64ull << 20)
+enum { LOG_EARLY, LOG_FILE, LOG_OFF };
+static int g_log_state;
+static PlatAppend *g_log_file;
+static char g_log_path[PLAT_PATH_MAX * 3];
+static char g_log_early[32768];
+static size_t g_log_early_n;
+static uint64_t g_log_bytes;
+
+void rt_log_raw(const char *p, size_t n) {
+    fwrite(p, 1, n, stderr);
+#ifdef ASTRAL_PS5_GUEST_STAGE
+    if ((n >= 10 && !memcmp(p, "[host] vk:", 10) &&
+         !(n >= 15 && !memcmp(p, "[host] vk: ASTC", 15))) ||
+        (n >= 11 && !memcmp(p, "[host] gfx:", 11)) ||
+        (n >= 18 && !memcmp(p, "[host] gfx_shader:", 18)) ||
+        (n >= 19 && !memcmp(p, "[host] vk_pipeline:", 19)) ||
+        (n >= 12 && !memcmp(p, "[host] perf:", 12)) ||
+        (n >= 11 && !memcmp(p, "[host] mem:", 11)) ||
+        (n >= 11 && !memcmp(p, "[host] cpu:", 11)) ||
+        (n >= 13 && !memcmp(p, "[host] input:", 13)) ||
+        (n >= 12 && !memcmp(p, "[host] menu:", 12)) ||
+        (n >= 13 && !memcmp(p, "[host] swkbd:", 13)) ||
+        (n >= sizeof "[host] oe:" - 1 && !memcmp(p, "[host] oe:", sizeof "[host] oe:" - 1)) ||
+        (n >= sizeof "[host] guest: configured" - 1 &&
+         !memcmp(p, "[host] guest: configured", sizeof "[host] guest: configured" - 1)) ||
+        (n >= sizeof "[host] RomFS: voice asset" - 1 &&
+         !memcmp(p, "[host] RomFS: voice asset", sizeof "[host] RomFS: voice asset" - 1)) ||
+        (n >= sizeof "[host] frame rate:" - 1 &&
+         !memcmp(p, "[host] frame rate:", sizeof "[host] frame rate:" - 1)) ||
+        (n >= sizeof "[host] audren: trace" - 1 &&
+         !memcmp(p, "[host] audren: trace", sizeof "[host] audren: trace" - 1)) ||
+        (n >= sizeof "[host] audout: trace" - 1 &&
+         !memcmp(p, "[host] audout: trace", sizeof "[host] audout: trace" - 1)) ||
+        (n >= 7 && !memcmp(p, "FATAL: ", 7)) ||
+        (n >= 13 && !memcmp(p, "[host] FATAL:", 13))) {
+        char stage_line[512];
+        size_t copy = n < sizeof stage_line - 1 ? n : sizeof stage_line - 1;
+        memcpy(stage_line, p, copy);
+        while (copy && (stage_line[copy - 1] == '\n' || stage_line[copy - 1] == '\r')) copy--;
+        stage_line[copy] = 0;
+        astral_ps5_guest_trace_file(stage_line);
+    }
+#endif
+    int state = __atomic_load_n(&g_log_state, __ATOMIC_ACQUIRE);
+    if (state == LOG_EARLY) {
+        size_t at = __atomic_fetch_add(&g_log_early_n, n, __ATOMIC_RELAXED);
+        if (at + n <= sizeof g_log_early) memcpy(g_log_early + at, p, n);
+    } else if (state == LOG_FILE) {
+        uint64_t at = __atomic_fetch_add(&g_log_bytes, n, __ATOMIC_RELAXED);
+        if (at + n <= LOG_CAP) {
+            plat_append_write(g_log_file, p, n);
+        } else if (at <= LOG_CAP) {   // the first write past the cap says so, once
+            static const char cut[] = "[host] log: the file reached 64 MiB, the rest of this run goes to stderr only\n";
+            plat_append_write(g_log_file, cut, sizeof cut - 1);
+        }
+    }
+}
+
+void rt_vlogf(const char *fmt, va_list ap) {
+    char buf[2048];
+    int n = vsnprintf(buf, sizeof buf, fmt, ap);
+    if (n > 0) rt_log_raw(buf, n < (int)sizeof buf ? (size_t)n : sizeof buf - 1);
+}
+
+void rt_logf(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    rt_vlogf(fmt, ap);
+    va_end(ap);
+}
+
+void rt_log(const char *fmt, ...) {
+    char buf[2048];
+    int n = snprintf(buf, sizeof buf, "[host] ");
+    va_list ap;
+    va_start(ap, fmt);
+    int k = vsnprintf(buf + n, sizeof buf - n - 1, fmt, ap);
+    va_end(ap);
+    n = k < 0 ? n : n + k < (int)sizeof buf - 1 ? n + k : (int)sizeof buf - 2;
+    buf[n++] = '\n';
+    rt_log_raw(buf, n);
+}
+
+const char *rt_log_path(void) {
+    return __atomic_load_n(&g_log_state, __ATOMIC_ACQUIRE) == LOG_FILE ? g_log_path : NULL;
+}
+
+// Opens the log file for a game run (game = 1) and writes the buffered lines to it; anything else drops them. Runs on
+// the main thread before the boot starts other threads.
+static void log_open(int game) {
+    char dir[PLAT_PATH_MAX * 3], from[PLAT_PATH_MAX * 3 + 16], to[PLAT_PATH_MAX * 3 + 16];
+    char *cut = NULL;
+#ifdef __PROSPERO__
+    if (game) {
+        snprintf(dir, sizeof dir, "/data/AstralChain/logs");
+        cut = plat_last_sep(dir);
+    }
+#endif
+    if (!cut && game && !plat_stderr_path(dir, sizeof dir) && plat_exe_path(dir, sizeof dir)) {
+        cut = plat_last_sep(dir);
+        char *f = strrchr(dir, '/');
+        if (f > cut) cut = f;
+    }
+    if (cut && (size_t)(cut - dir) + sizeof "/logs" <= sizeof dir) {
+        strcpy(cut, "/logs");
+        plat_file_mkdir_p(dir);
+        for (int i = LOG_KEEP - 1; i > 0; i--) {   // totk.3.log -> totk.4.log, ..., astralchain.log -> totk.1.log
+            if (i > 1) snprintf(from, sizeof from, "%s/totk.%d.log", dir, i - 1);
+            else snprintf(from, sizeof from, "%s/astralchain.log", dir);
+            snprintf(to, sizeof to, "%s/totk.%d.log", dir, i);
+            if (plat_file_exists(from)) plat_file_replace(from, to);
+        }
+        snprintf(g_log_path, sizeof g_log_path, "%s/astralchain.log", dir);
+        g_log_file = plat_append_open(g_log_path);
+    }
+    if (!g_log_file) {
+        __atomic_store_n(&g_log_state, LOG_OFF, __ATOMIC_RELEASE);
+        return;
+    }
+    size_t n = __atomic_load_n(&g_log_early_n, __ATOMIC_RELAXED);
+    if (n > sizeof g_log_early) n = sizeof g_log_early;
+    plat_append_write(g_log_file, g_log_early, n);
+    g_log_bytes = n;
+    __atomic_store_n(&g_log_state, LOG_FILE, __ATOMIC_RELEASE);
+    rt_log("log: %s", g_log_path);
+}
+
+static void parse_trace(void) {
+    const char *e = cfg_get("AC_TRACE");   // no default: nothing is traced when unset
+    if (!e) return;
+    static const struct { const char *name; unsigned bit; } names[] = {
+        {"svc", RT_TRACE_SVC}, {"host", RT_TRACE_HOSTCALL}, {"ipc", RT_TRACE_IPC}, {"fs", RT_TRACE_FS},
+        {"gfx", RT_TRACE_GFX}, {"perf", RT_TRACE_PERF}, {"sched", RT_TRACE_SCHED}, {"audio", RT_TRACE_AUDIO},
+        {"present", RT_TRACE_PRESENT}, {"dirty", RT_TRACE_DIRTY}, {"latency", RT_TRACE_LATENCY}, {"all", ~0u}};
+    for (const char *p = e; *p;) {
+        size_t n = strcspn(p, ",");
+        int known = 0;
+        for (unsigned i = 0; i < sizeof names / sizeof *names; i++)
+            if (strlen(names[i].name) == n && !strncmp(p, names[i].name, n)) rt_trace |= names[i].bit, known = 1;
+        if (!known && n) rt_log("AC_TRACE: unknown item '%.*s' (svc, host, ipc, fs, gfx, perf, sched, audio, present, dirty, latency, all)", (int)n, p);
+        p += n + (p[n] == ',');
+    }
+}
+
+void rt_sha256(const void *p, size_t n, uint8_t out[32]) { sha256(p, n, out); }
+
+// ---- configuration
+static RtConfig cfg;
+const RtConfig *rt_config(void) { return &cfg; }
+
+// ---- runtime services the generated code calls (cpu.h)
+// cpu.h RT_FPCR_NOTE: diagnostic only, the write itself takes effect as before (runtime/simd.h slow paths). One line
+// per distinct RMode/FZ pair (FPCR bits 22-24).
+void rt_fpcr_rmode(uint64_t fpcr, uint64_t lr) {
+    static unsigned seen;
+    unsigned bit = 1u << ((fpcr >> 22) & 7);
+    if (__atomic_fetch_or(&seen, bit, __ATOMIC_RELAXED) & bit) return;
+    static const char *const mode[] = {"nearest", "+inf", "-inf", "zero"};
+    char at[128];
+    rt_log("fpcr: guest code set rounding mode %s, flush-to-zero %s (FPCR %#llx), in a function called from %s",
+           mode[(fpcr >> 22) & 3], fpcr & (1u << 24) ? "on" : "off", (unsigned long long)fpcr,
+           ldr_describe(lr, at, sizeof at));
+}
+
+void rt_brk(Cpu *c, uint32_t imm, uint64_t pc) {
+    char at[128], lr[128];
+    rt_fatal("brk #%#x at %s (lr %s)", imm, ldr_describe(pc, at, sizeof at), ldr_describe(c->x[30], lr, sizeof lr));
+}
+
+void rt_udf(Cpu *c, uint64_t pc) {
+    char at[128], lr[128];
+    rt_fatal("undefined instruction at %s (lr %s)", ldr_describe(pc, at, sizeof at),
+             ldr_describe(c->x[30], lr, sizeof lr));
+}
+
+// CNTPCT_EL0: the Switch counter runs at 19.2 MHz. The scale is set before main, so no thread reads it half written.
+static PlatScale tick_scale;
+
+__attribute__((constructor)) static void tick_scale_init(void) { tick_scale = plat_scale(19200000u, plat_counter_hz()); }
+
+uint64_t rt_ticks(void) { return plat_scaled(tick_scale, plat_counter()); }
+
+// ---- crash reporter
+typedef struct { uintptr_t host; uint64_t guest; } FnRev;
+static FnRev *fn_rev;
+static uint64_t fn_rev_n;
+
+static int by_host(const void *a, const void *b) {
+    uintptr_t x = ((const FnRev *)a)->host, y = ((const FnRev *)b)->host;
+    return x < y ? -1 : x > y;
+}
+
+// The lifted function that contains a host code address, by the nearest function start below it; 0 outside the lifted
+// code.
+static uint64_t lifted_function(uintptr_t rip) {
+    if (!fn_rev) {
+        static RtModule mods[MAX_MODULES];
+        int n = rt_linked_modules(mods, MAX_MODULES);
+        uint64_t total = 0;
+        for (int i = 0; i < n; i++) total += mods[i].count;
+        fn_rev = malloc((total ? total : 1) * sizeof *fn_rev);
+        if (!fn_rev) return 0;
+        for (int i = 0; i < n; i++)
+            for (uint64_t k = 0; k < mods[i].count; k++)
+                fn_rev[fn_rev_n++] = (FnRev){(uintptr_t)mods[i].fns[k], mods[i].addrs[k]};
+        qsort(fn_rev, fn_rev_n, sizeof *fn_rev, by_host);
+    }
+    // The lifted code is one range with the host code outside it (kernel.c ap_init checks that); an address above the
+    // last function start is taken for host code, which costs only the last function's body.
+    if (!fn_rev_n || rip > fn_rev[fn_rev_n - 1].host) return 0;
+    uint64_t lo = 0, hi = fn_rev_n;
+    while (lo < hi) {
+        uint64_t mid = (lo + hi) / 2;
+        if (fn_rev[mid].host <= rip) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo ? fn_rev[lo - 1].guest : 0;
+}
+
+static int readable(uint64_t a, uint64_t n) { return plat_mem_readable(a, n); }
+
+static void crash_handler(const PlatCrash *x) {
+    static volatile int32_t busy;
+    if (plat_xchg32(&busy, 1)) plat_exit(71);
+#ifdef ASTRAL_PS5_GUEST_STAGE
+    char stage_crash[256];
+    snprintf(stage_crash, sizeof stage_crash,
+             "FATAL: %s signal=%u host=%p address=%#llx access=%d",
+             x->what, x->code, (void *)x->rip, (unsigned long long)x->addr, x->access);
+    astral_ps5_guest_trace_file(stage_crash);
+    snprintf(stage_crash, sizeof stage_crash,
+             "FATAL: self=%p rsp=%p rbp=%p rax=%p rbx=%p rcx=%p rdx=%p",
+             (void *)crash_handler, (void *)x->host_sp, (void *)x->host_bp,
+             (void *)x->host_rax, (void *)x->host_rbx, (void *)x->host_rcx,
+             (void *)x->host_rdx);
+    astral_ps5_guest_trace_file(stage_crash);
+    snprintf(stage_crash, sizeof stage_crash,
+             "FATAL: rdi=%p rsi=%p r8=%p r9=%p r10=%p r11=%p",
+             (void *)x->host_rdi, (void *)x->host_rsi, (void *)x->host_r8,
+             (void *)x->host_r9, (void *)x->host_r10, (void *)x->host_r11);
+    astral_ps5_guest_trace_file(stage_crash);
+    for (int i = 0; i < 12; i += 4) {
+        snprintf(stage_crash, sizeof stage_crash,
+                 "FATAL: stack+%02x: %p %p %p %p",
+                 i * 8, (void *)x->stack_words[i], (void *)x->stack_words[i + 1],
+                 (void *)x->stack_words[i + 2], (void *)x->stack_words[i + 3]);
+        astral_ps5_guest_trace_file(stage_crash);
+    }
+    Cpu *stage_cpu = kern_cpu();
+    if (stage_cpu) {
+        snprintf(stage_crash, sizeof stage_crash,
+                 "FATAL: guest pc=%#llx lr=%#llx sp=%#llx x0=%#llx x1=%#llx",
+                 (unsigned long long)stage_cpu->pc, (unsigned long long)stage_cpu->x[30],
+                 (unsigned long long)stage_cpu->sp, (unsigned long long)stage_cpu->x[0],
+                 (unsigned long long)stage_cpu->x[1]);
+        astral_ps5_guest_trace_file(stage_crash);
+    }
+#endif
+    char d[160];
+    uintptr_t rip = x->rip;
+    rt_logf("FATAL: %s (%#x) at host %p (%s+%#llx)", x->what, x->code, (void *)rip,
+            x->module ? x->module : "astralchain", (unsigned long long)x->offset);
+    if (x->access >= 0)
+        rt_logf(", %s address %#llx", x->access == 1 ? "writing" : x->access == 8 ? "executing" : "reading",
+                (unsigned long long)x->addr);
+    rt_logf(", host thread %s\n", x->thread[0] ? x->thread : "without a name");
+    if (x->module)   // a driver's fault: the frames below are the port's calls that led into it
+        rt_logf("  the fault is in %s, not in the port's code; the frames below are where the port called it\n",
+                x->module);
+    // A driver that runs out of memory faults or throws instead of returning an error: the commit tells that apart from
+    // a driver bug, as rt_fatal's line does for the port's own failed allocations (the census logs it at frames 600 and
+    // 1800 as the baseline to compare with).
+    double proc, sys_used, sys_limit;
+    plat_commit_info(&proc, &sys_used, &sys_limit);
+    rt_logf("  memory commit: this process %.0f MB, the system %.0f of %.0f MB\n", proc, sys_used, sys_limit);
+    uint64_t f = x->module ? 0 : lifted_function(rip);
+    if (f) rt_logf("  in lifted function f_%llx = %s\n", (unsigned long long)f, ldr_describe(f, d, sizeof d));
+    for (int i = 0; i < x->nframes; i++) {   // abort, invalid parameter, another module's fault: the host callers
+        uint64_t g = lifted_function(x->frames[i]);
+        rt_logf("  host frame %2d: astralchain+%#llx", i, (unsigned long long)(x->frames[i] - x->base));
+        if (g) rt_logf(" in lifted function f_%llx", (unsigned long long)g);
+        rt_log_raw("\n", 1);
+    }
+    Cpu *c = kern_cpu();
+    if (c) {
+        for (int i = 0; i < 31; i++)
+            rt_logf("  x%-2d %016llx%s", i, (unsigned long long)c->x[i], i % 4 == 3 ? "\n" : "");
+        rt_logf("  sp  %016llx\n  pc  %016llx  lr %s\n", (unsigned long long)c->sp, (unsigned long long)c->pc,
+                ldr_describe(c->x[30], d, sizeof d));
+        uint64_t fp = c->x[29];
+        for (int n = 0; n < 32 && fp && !(fp & 7) && readable(fp, 16); n++) {
+            uint64_t next = LD64(fp), lr = LD64(fp + 8);
+            rt_logf("  guest frame %2d: %s\n", n, ldr_describe(lr, d, sizeof d));
+            if (next <= fp || next - fp > (64u << 20)) break;
+            fp = next;
+        }
+    } else {
+        rt_logf("  not on a guest thread\n");
+    }
+    kern_free_cores_note();
+    fflush(stderr);
+    plat_exit(71);
+}
+
+// ---- self-test: layout, dispatch table, host-function registry, without game files
+static int failures;
+#define CHECK(cond, ...) do { if (!(cond)) { failures++; printf("  FAIL: " __VA_ARGS__); putchar('\n'); } } while (0)
+
+static double now_s(void) { return (double)plat_now_ns() / 1e9; }
+
+static volatile int host_probe_hits;
+static void host_probe(Cpu *c) { host_probe_hits++; c->x[0] = 42; }
+
+// The instruction set build_game.py --cpu compiled for: v3 (AVX2/FMA/BMI2, the default) or v2 (SSE4.2/POPCNT).
+#ifndef RT_CPU_LEVEL
+#define RT_CPU_LEVEL 3
+#endif
+
+static void check_cpu(void) {
+    __builtin_cpu_init();
+#if RT_CPU_LEVEL >= 3
+    int ok = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("bmi2");
+    printf("cpu: x86-64-v3 (AVX2, FMA, BMI2) %s\n", ok ? "present" : "MISSING");
+    CHECK(ok, "the lifted code is built for x86-64-v3");
+#else
+    int ok = __builtin_cpu_supports("sse4.2") && __builtin_cpu_supports("popcnt");
+    printf("cpu: x86-64-v2 (SSE4.2, POPCNT) %s\n", ok ? "present" : "MISSING");
+    CHECK(ok, "the lifted code is built for x86-64-v2");
+#endif
+}
+
+// Layout: ascending, no overlap, below 2^39, and inside the window mem_init reserved.
+static void check_layout(void) {
+    const RtLayoutEntry *lay = rt_layout;
+    int n = rt_layout_count;
+    printf("layout: %d modules\n", n);
+    for (int i = 0; i < n; i++) {
+        printf("  %-8s base %#llx  size %#10llx  end %#llx\n", lay[i].name, (unsigned long long)lay[i].base,
+               (unsigned long long)lay[i].size, (unsigned long long)(lay[i].base + lay[i].size));
+        CHECK(lay[i].size > 0, "%s has size 0", lay[i].name);
+        CHECK(lay[i].base % 0x10000 == 0, "%s base is not 64 KiB aligned", lay[i].name);
+        CHECK(lay[i].base + lay[i].size <= RT_KERNEL_BASE, "%s reaches into the kernel region", lay[i].name);
+        if (i) {
+            CHECK(lay[i].base > lay[i - 1].base, "%s base is not above %s", lay[i].name, lay[i - 1].name);
+            CHECK(lay[i - 1].base + lay[i - 1].size <= lay[i].base, "%s overlaps %s", lay[i - 1].name, lay[i].name);
+        }
+        uint64_t end;
+        int ours = plat_mem_state(lay[i].base, lay[i].base + 1, &end) == PLAT_MEM_RESERVED;
+        CHECK(ours, "%s is not inside the reserved module window", lay[i].name);
+    }
+    const RtGuestLayout *g = mem_layout();
+    printf("guest memory: aslr %#llx+%#llx stack %#llx heap %#llx alias %#llx+%#llx kernel %#llx host functions %#llx\n",
+           (unsigned long long)g->aslr.base, (unsigned long long)g->aslr.size, (unsigned long long)g->stack.base,
+           (unsigned long long)g->heap.base, (unsigned long long)g->alias.base, (unsigned long long)g->alias.size,
+           (unsigned long long)g->kernel.base, (unsigned long long)g->hostfn.base);
+    CHECK(g->alias.base + g->alias.size <= lay[0].base && g->heap.base + g->heap.size <= g->alias.base,
+          "guest regions overlap");
+}
+
+// Every function start dispatches to its own function. The word after a start (unless that is a start too), a
+// misaligned address and the word below the module dispatch to nothing.
+static void check_modules(const RtModule *mods, int n) {
+    uint64_t total = 0;
+    for (int i = 0; i < n; i++) {
+        const RtModule *m = &mods[i];
+        const RtLayoutEntry *l = NULL;
+        for (int k = 0; k < rt_layout_count; k++)
+            if (!strcmp(rt_layout[k].name, m->name)) l = &rt_layout[k];
+        CHECK(l && l->base == m->base && l->size == m->size, "%s: linked base/size differ from the layout", m->name);
+
+        uint64_t bad = 0, bad_neg = 0;
+        for (uint64_t k = 0; k < m->count; k++) {
+            uint64_t a = m->addrs[k];
+            if (rt_dispatch_lookup(a) != m->fns[k] && bad++ < 5)
+                printf("  FAIL: %s_fn_addrs[%llu] %#llx does not dispatch to its function\n", m->name,
+                       (unsigned long long)k, (unsigned long long)a);
+            int next_is_start = k + 1 < m->count && m->addrs[k + 1] == a + 4;
+            if ((!next_is_start && rt_dispatch_lookup(a + 4)) || rt_dispatch_lookup(a + 2)) bad_neg++;
+        }
+        if (rt_dispatch_lookup(m->base - 4)) bad_neg++;
+        failures += bad > 0;
+        CHECK(!bad_neg, "%s: %llu addresses that are not function starts dispatch to a function", m->name,
+              (unsigned long long)bad_neg);
+        uint64_t lo = m->count ? m->addrs[0] : 0, hi = m->count ? m->addrs[m->count - 1] : 0;
+        printf("  %-8s %8llu functions, first %#llx, last %#llx: %s\n", m->name, (unsigned long long)m->count,
+               (unsigned long long)lo, (unsigned long long)hi, bad || bad_neg ? "FAIL" : "ok");
+        total += m->count;
+    }
+    printf("  total    %8llu functions\n", (unsigned long long)total);
+}
+
+static void bench(const RtModule *mods, int n) {
+    uint64_t total = 0, sink = 0;
+    double t0 = now_s();
+    for (int i = 0; i < n; i++) {
+        for (uint64_t k = 0; k < mods[i].count; k++) sink += (uintptr_t)rt_dispatch_lookup(mods[i].addrs[k]);
+        total += mods[i].count;
+    }
+    double dt = now_s() - t0;
+    __asm__ volatile("" ::"r"(sink));
+    if (total) printf("lookup: %.1f ns per function start (address order)\n", dt * 1e9 / (double)total);
+}
+
+// Memory SVCs without modules: heap, physical memory in the alias region, a stack move, QueryMemory, GetInfo.
+static void check_memory(void) {
+    const RtGuestLayout *g = mem_layout();
+    RtMemoryInfo q;
+    uint64_t heap = 0, v = 0;
+    int before = failures;
+    CHECK(mem_set_heap_size(0x400000, &heap) == 0 && heap == g->heap.base, "SetHeapSize 4 MiB");
+    memset((void *)(uintptr_t)heap, 0xAB, 0x400000);
+    mem_query(heap + 0x1000, &q);
+    CHECK(q.base == heap && q.size == 0x400000 && q.state == 5 && q.perm == 3, "QueryMemory on the heap");
+    CHECK(mem_set_heap_size(0x300000, &heap) != 0, "SetHeapSize accepts a size that is not a 2 MiB multiple");
+
+    uint64_t a = g->alias.base + 0x100000;
+    CHECK(mem_map_physical(a, 0x10000) == 0, "MapPhysicalMemory");
+    ST64(a + 0x8000, 0x1234);
+    CHECK(mem_map_physical(a - 0x4000, 0x20000) == 0 && LD64(a + 0x8000) == 0x1234,
+          "MapPhysicalMemory over a mapped range lost its contents");
+    mem_query(a, &q);
+    CHECK(q.base == a - 0x4000 && q.size == 0x20000 && q.state == 5, "QueryMemory on mapped alias pages");
+    mem_info(7, &v);
+    CHECK(v == 0x400000 + 0x20000, "GetInfo 7 (used memory) %#llx", (unsigned long long)v);
+
+    uint64_t stack = g->stack.base + 0x100000;
+    ST64(a + 8, 0x99);
+    CHECK(mem_map(stack, a, 0x4000) == 0 && LD64(stack + 8) == 0x99, "MapMemory alias -> stack did not copy");
+    ST64(stack + 0x10, 0x5678);
+    mem_query(stack, &q);
+    CHECK(q.base == stack && q.size == 0x4000 && q.state == 0xB, "QueryMemory on a moved stack");
+    mem_query(a, &q);
+    CHECK(q.base == a && q.state == 5 && q.perm == 0, "QueryMemory on a moved stack's source");
+    CHECK(mem_unmap_physical(a, 0x4000) != 0, "UnmapPhysicalMemory under a moved stack");
+    CHECK(mem_unmap(stack, a, 0x4000) == 0 && LD64(a + 0x10) == 0x5678, "UnmapMemory did not copy the stack back");
+
+    CHECK(mem_unmap_physical(a - 0x4000, 0x20000) == 0, "UnmapPhysicalMemory");
+    mem_query(a, &q);
+    CHECK(q.state == 0 && q.base == g->alias.base && q.size == g->alias.size, "QueryMemory on the free alias region");
+    CHECK(mem_map_physical(a, 0x1000) == 0 && LD64(a + 0x10) == 0 && mem_unmap_physical(a, 0x1000) == 0,
+          "remapped physical memory is not zeroed");
+    CHECK(mem_map_physical(a, 0x100000000ull) == 0x10801, "MapPhysicalMemory beyond the pool is not LimitReached");
+    mem_query(RT_HOSTFN_BASE + 0x40, &q);
+    CHECK(q.state == 0x10 && q.base == RT_HOSTFN_BASE, "QueryMemory on the host-function window");
+    mem_query(g->alias.base + g->alias.size + 0x1000, &q);
+    CHECK(q.state == 3 && q.base == g->alias.base + g->alias.size, "QueryMemory on host memory");
+    CHECK(mem_set_heap_size(0, &heap) == 0, "SetHeapSize 0");
+    printf("memory: heap, physical memory, stack move, QueryMemory, GetInfo: %s\n", failures > before ? "FAIL" : "ok");
+}
+
+static int selftest(void) {
+    static RtModule mods[MAX_MODULES];
+    int n = rt_linked_modules(mods, MAX_MODULES);
+
+    check_cpu();
+    check_layout();
+    uint64_t probe = hostfn_register("<selftest probe>", host_probe);
+
+    double t0 = now_s();
+    hostfn_seal();
+    double dt = now_s() - t0;
+    RtDispatchStats s = rt_dispatch_stats();
+    printf("dispatch: %d modules linked, table covers %#llx-%#llx: %llu slots, %.1f MiB reserved, built in %.0f ms\n",
+           n, (unsigned long long)s.lo, (unsigned long long)s.hi, (unsigned long long)s.slots,
+           (double)s.table_bytes / (1 << 20), dt * 1e3);
+    check_modules(mods, n);
+    CHECK(s.functions > 0, "no functions linked");
+    Cpu *c = plat_aligned_alloc(sizeof(Cpu), 64);
+    memset(c, 0, sizeof *c);
+    rt_fpcr_threshold(c);
+    uint64_t r = rt_call(c, probe, 1, (uint64_t)7);
+    CHECK(rt_dispatch_lookup(probe) && r == 42 && host_probe_hits == 1 && c->x[30] == 0,
+          "a registered host function does not dispatch through rt_call");
+    CHECK(!rt_dispatch_lookup(probe + 16), "an unregistered host-function address dispatches");
+    CHECK(rt_dispatch_lookup(RT_RET_HOST), "the rt_call return sentinel is not registered");
+    plat_aligned_free(c);
+    bench(mods, n);
+
+    void *k1 = mem_kernel_alloc(0x200, 16), *k2 = mem_kernel_alloc(0x2000, 0x1000);
+    CHECK((uintptr_t)k1 - RT_KERNEL_BASE < RT_KERNEL_SIZE && !((uintptr_t)k2 & 0xFFF) && k1 != k2,
+          "kernel-region allocation");
+    mem_kernel_free(k1, 0x200);
+    CHECK(mem_kernel_alloc(0x200, 16) == k1, "a freed kernel-region block is not reused");
+    check_memory();
+
+    float used, total, proc;
+    plat_mem_info(&used, &total, &proc);
+    if (proc >= 0) printf("process: working set %.0f MiB\n", proc);
+    printf("selftest: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
+    return failures ? 1 : 0;
+}
+
+static int usage(const char *argv0) {
+    fprintf(stderr, "usage: %s [--exefs DIR] [--romfs DIR] [--profile DIR] [--selftest | --probe-loader | "
+                    "--probe-cfg | --probe-dpi | --probe-mods | --probe-kernel | --probe-ipc | --probe-services | --probe-fs | --probe-gfx-abi | "
+                    "--probe-nvn | --probe-nvn-tex | --probe-window | --probe-shader | --probe-vkmem | "
+                    "--probe-vkexec | --probe-astc | --probe-latency | --prepare-shaders | --warm-shaders | --boot |--seconds S [--shot PNG]]\n", argv0);
+    return 2;
+}
+
+// Paths for a copied folder (tools/package_build.py). Per path: AC_EXEFS, AC_ROMFS, AC_PROFILE_DIR, else the
+// folder next to astralchain.exe (exefs with main.npdm, romfs with romfs.bin, any profile folder) if it is there, else the
+// path baked in at build time. A relative value is relative to astralchain.exe's folder.
+static char pp_exefs[PLAT_PATH_MAX * 2], pp_romfs[PLAT_PATH_MAX * 2], pp_profile[PLAT_PATH_MAX * 2];
+
+static const char *portable_path(const char *dir, const char *var, const char *sub, const char *must, char *out, size_t cap,
+                                 const char *fallback) {
+    const char *e = cfg_get(var);
+    if (e && *e) {
+        int abs_path = e[0] == '\\' || e[0] == '/' || e[1] == ':';
+        if (abs_path) snprintf(out, cap, "%s", e);
+        else snprintf(out, cap, "%s/%s", dir, e);
+        return out;
+    }
+    char probe[PLAT_PATH_MAX * 3];
+    snprintf(out, cap, "%s/%s", dir, sub);
+    if (!must) return plat_dir_exists(out) ? out : fallback;   // the folder itself is the sign
+    snprintf(probe, sizeof probe, "%s/%s", out, must);
+    return plat_file_exists(probe) ? out : fallback;
+}
+
+static void portable_paths(RtConfig *c) {
+    char exe[PLAT_PATH_MAX * 2];
+    int n = plat_exe_path(exe, sizeof exe);
+    char *cut = n && n < sizeof exe ? plat_last_sep(exe) : NULL;
+    if (!cut) return;
+    *cut = 0;
+    c->exefs = portable_path(exe, "AC_EXEFS", "exefs", "main.npdm", pp_exefs, sizeof pp_exefs, c->exefs);
+    c->romfs = portable_path(exe, "AC_ROMFS", "romfs", "romfs.bin", pp_romfs, sizeof pp_romfs, c->romfs);
+    c->profile = portable_path(exe, "AC_PROFILE_DIR", "profile", NULL, pp_profile, sizeof pp_profile, c->profile);
+}
+
+int main(int argc, char **argv) {
+#if defined(__PROSPERO__) && defined(ASTRAL_PS5_MEM_STAGE)
+    (void)argc;
+    (void)argv;
+#ifdef ASTRAL_PS5_GUEST_STAGE
+    plat_file_mkdir_p("/data/AstralChain/logs");
+#endif
+    FILE *stage_log = ps5_stage_log_open("w");
+    if (stage_log) fclose(stage_log);
+    astral_ps5_mem_stage_note("main reached; before mem_init");
+    mem_init();
+#ifdef ASTRAL_PS5_GUEST_STAGE
+    cfg = (RtConfig){.exefs = rt_default_exefs, .romfs = rt_default_romfs,
+                     .profile = rt_default_profile, .boot = 1, .gpu = "vulkan"};
+    portable_paths(&cfg);
+    // /app0 is the read-only title mount. Guest save data and runtime caches
+    // must live on the writable data mount, independent of the eboot path.
+    cfg.profile = "/data/AstralChain";
+    plat_file_mkdir_p(cfg.profile);
+    if (!plat_dir_exists(cfg.profile)) rt_fatal("guest: cannot create writable profile %s", cfg.profile);
+    astral_ps5_mem_stage_note("guest: writable profile ready under /data");
+    rt_trace |= RT_TRACE_PERF;
+    // PS5 RADV exposes host-pointer import. Avoid copying every untracked
+    // CPU-visible pool into a Vulkan shadow on each guest submission.
+    plat_setenv("AC_SHADOW", "0");
+    plat_setenv("AC_PERF_SLOW_MS", "500");
+    astral_ps5_mem_stage_note("incremental eboot update active; before guest boot");
+    plat_crash_hook(crash_handler);
+    rt_boot();
+    astral_ps5_mem_stage_note("guest boot: unexpected return");
+    astral_ps5_mem_stage_exit();
+#endif
+#ifdef ASTRAL_PS5_ROMFS_STAGE
+    cfg = (RtConfig){.exefs = rt_default_exefs, .romfs = rt_default_romfs,
+                     .profile = rt_default_profile};
+    portable_paths(&cfg);
+    astral_ps5_mem_stage_note("RomFS: before fs_init");
+    fs_init();
+    char romfs_note[256];
+    snprintf(romfs_note, sizeof romfs_note, "RomFS initialized: files=%llu",
+             (unsigned long long)romfs_file_count());
+    astral_ps5_mem_stage_note(romfs_note);
+    uint64_t sample_off = (ROMFS_SIZE / 2) & ~UINT64_C(0x3fff);
+    char image_path[PLAT_PATH_MAX * 2];
+    snprintf(image_path, sizeof image_path, "%s/romfs.bin", cfg.romfs);
+    PlatFile *romfs_file = plat_file_open(image_path);
+    uint32_t expected = 0;
+    int64_t got = romfs_file ? plat_file_pread(romfs_file, &expected, sizeof expected, sample_off) : -1;
+    if (romfs_file) plat_file_close(romfs_file);
+    astral_ps5_mem_stage_note("RomFS: before middle-page guest read");
+    uint32_t actual = *(volatile const uint32_t *)(uintptr_t)(ROMFS_BASE + sample_off);
+    snprintf(romfs_note, sizeof romfs_note, "RomFS middle: read=%lld match=%d",
+             (long long)got, got == sizeof actual && actual == expected);
+    astral_ps5_mem_stage_note(romfs_note);
+    astral_ps5_mem_stage_note(romfs_file_count() == 8701 && got == sizeof actual && actual == expected
+        ? "RomFS PASS; requesting clean exit" : "RomFS FAIL; requesting clean exit");
+    astral_ps5_mem_stage_exit();
+#endif
+#ifdef ASTRAL_PS5_PREBOOT_STAGE
+    cfg = (RtConfig){.exefs = rt_default_exefs, .romfs = rt_default_romfs,
+                     .profile = rt_default_profile};
+    portable_paths(&cfg);
+    astral_ps5_mem_stage_note("preboot: before rt_boot");
+    rt_boot();
+    astral_ps5_mem_stage_note("preboot: unexpected return");
+    astral_ps5_mem_stage_exit();
+#endif
+#ifdef ASTRAL_PS5_DISPATCH_STAGE
+    cfg = (RtConfig){.exefs = rt_default_exefs, .romfs = rt_default_romfs,
+                     .profile = rt_default_profile};
+    portable_paths(&cfg);
+    astral_ps5_mem_stage_note("dispatch: before ldr_load");
+    ldr_load(cfg.exefs);
+    astral_ps5_mem_stage_note("dispatch: before hostfn_seal");
+    hostfn_seal();
+    RtDispatchStats ds = rt_dispatch_stats();
+    GuestFn entry = rt_dispatch_lookup(ldr_symbol("nnMain"));
+    char dispatch_note[256];
+    snprintf(dispatch_note, sizeof dispatch_note,
+             "dispatch: funcs=%llu table=%llu MiB nnMain=%s",
+             (unsigned long long)ds.functions,
+             (unsigned long long)(ds.table_bytes >> 20), entry ? "FOUND" : "MISSING");
+    astral_ps5_mem_stage_note(dispatch_note);
+    astral_ps5_mem_stage_note(entry && ds.functions > 60000 && ds.table_bytes > 0
+        ? "dispatch PASS; requesting clean exit" : "dispatch FAIL; requesting clean exit");
+    astral_ps5_mem_stage_exit();
+#endif
+#ifdef ASTRAL_PS5_LOADER_STAGE
+    cfg = (RtConfig){.exefs = rt_default_exefs, .romfs = rt_default_romfs,
+                     .profile = rt_default_profile};
+    portable_paths(&cfg);
+    char loader_note[256];
+    snprintf(loader_note, sizeof loader_note, "before ldr_load: %s", cfg.exefs);
+    astral_ps5_mem_stage_note(loader_note);
+    ldr_load(cfg.exefs);
+    snprintf(loader_note, sizeof loader_note, "loader PASS: modules=%d nnMain=%#llx",
+             ldr_count(), (unsigned long long)ldr_symbol("nnMain"));
+    astral_ps5_mem_stage_note(loader_note);
+    astral_ps5_mem_stage_exit();
+#endif
+#ifdef ASTRAL_PS5_FILE_STAGE
+    cfg = (RtConfig){.exefs = rt_default_exefs, .romfs = rt_default_romfs,
+                     .profile = rt_default_profile};
+    portable_paths(&cfg);
+    char file_note[256];
+    snprintf(file_note, sizeof file_note, "ExeFS path: %s", cfg.exefs);
+    astral_ps5_mem_stage_note(file_note);
+    for (int i = 0; i < rt_exefs_sha256_count; i++) {
+        const char *name = rt_exefs_sha256[i].file;
+        char path[PLAT_PATH_MAX * 2];
+        snprintf(path, sizeof path, "%s/%s", cfg.exefs, name);
+        int64_t bytes = plat_file_size(path);
+        snprintf(file_note, sizeof file_note, "before verified read %s: bytes=%lld", name,
+                 (long long)bytes);
+        astral_ps5_mem_stage_note(file_note);
+        if (bytes <= 0) astral_ps5_mem_stage_exit();
+        size_t verified_bytes = 0;
+        uint8_t *verified = ldr_read_verified(cfg.exefs, name, &verified_bytes);
+        free(verified);
+        snprintf(file_note, sizeof file_note, "verified %s: bytes=%llu", name,
+                 (unsigned long long)verified_bytes);
+        astral_ps5_mem_stage_note(file_note);
+    }
+    astral_ps5_mem_stage_note("ExeFS files PASS; requesting clean exit");
+    astral_ps5_mem_stage_exit();
+#endif
+#ifdef ASTRAL_PS5_SPARSE_STAGE
+    char layout_note[128];
+    snprintf(layout_note, sizeof layout_note, "sparse alias base=%#llx size=%llu GiB",
+             (unsigned long long)mem_layout()->alias.base,
+             (unsigned long long)(mem_layout()->alias.size >> 30));
+    astral_ps5_mem_stage_note(layout_note);
+#endif
+#ifdef ASTRAL_PS5_ALIAS_TOUCH_STAGE
+    uint64_t alias_word = mem_layout()->alias.base + 0x10000;
+    astral_ps5_mem_stage_note("before first sparse 4 KiB commit");
+    int committed = plat_mem_commit(alias_word, 0x1000);
+    char touch_note[128];
+    snprintf(touch_note, sizeof touch_note, "first sparse commit: ok=%d", committed);
+    astral_ps5_mem_stage_note(touch_note);
+    if (!committed) astral_ps5_mem_stage_exit();
+    *(volatile uint32_t *)(uintptr_t)alias_word = UINT32_C(0xa57a1c11);
+    uint32_t value = *(volatile uint32_t *)(uintptr_t)alias_word;
+    snprintf(touch_note, sizeof touch_note, "sparse readback: value=%#x %s",
+             value, value == UINT32_C(0xa57a1c11) ? "PASS" : "FAIL");
+    astral_ps5_mem_stage_note(touch_note);
+    if (value != UINT32_C(0xa57a1c11)) astral_ps5_mem_stage_exit();
+    uint32_t mapped = mem_map_physical(alias_word, 0x1000);
+    snprintf(touch_note, sizeof touch_note, "MapPhysicalMemory: rc=%#x", mapped);
+    astral_ps5_mem_stage_note(touch_note);
+    if (mapped) astral_ps5_mem_stage_exit();
+    uint32_t unmapped = mem_unmap_physical(alias_word, 0x1000);
+    snprintf(touch_note, sizeof touch_note, "UnmapPhysicalMemory: rc=%#x", unmapped);
+    astral_ps5_mem_stage_note(touch_note);
+    if (unmapped) astral_ps5_mem_stage_exit();
+#endif
+#ifdef ASTRAL_PS5_ALIAS_TOUCH_STAGE
+    astral_ps5_mem_stage_note("alias touch PASS; requesting clean exit");
+#else
+    astral_ps5_mem_stage_note("mem_init completed; requesting clean exit");
+#endif
+    astral_ps5_mem_stage_exit();
+#endif
+#if defined(__PROSPERO__) && defined(ASTRAL_PS5_BOOT_STAGE)
+    (void)argc;
+    (void)argv;
+    Ps5StageNotice notice = {0};
+    snprintf(notice.message, sizeof notice.message, "Astral full startup: main reached; requesting clean exit");
+    sceKernelSendNotificationRequest(0, &notice, sizeof notice, 0);
+    FILE *stage_log = fopen("/data/astral_full_startup.txt", "w");
+    if (stage_log) {
+        fprintf(stage_log, "%s\n", notice.message);
+        fflush(stage_log);
+        fsync(fileno(stage_log));
+        fclose(stage_log);
+    }
+    sleep(2);
+    sceSystemServiceLoadExec("exit", NULL);
+    for (;;) sleep(1);
+#endif
+    mem_init();   // first: claim the guest address space before anything else can land there; reads astralchain.ini
+    // A restart from the settings menu (gfx_present.c gfx_window_closed) starts this process while the one it replaces
+    // is still exiting: its log, RomFS and saves are free once it is gone.
+    if (plat_restart_wait(30000) < 0) rt_log("restart: the previous process still runs after 30 s; starting anyway");
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+    plat_crash_hook(crash_handler);
+    parse_trace();
+    prof_start();
+    // Timed guest waits (kernel.c block_inner) sleep in whole milliseconds; at the default 15.6 ms tick a 1 ms wait
+    // costs a full tick. AC_TIMER_1MS=0 keeps the default for comparison.
+    if (cfg_bool("AC_TIMER_1MS")) plat_timer_1ms();
+    int power = plat_power_full();
+    if (power >= 0)
+        rt_log("power: %s", power ? "OS power throttling off (EcoQoS, timer resolution in the background)"
+                                  : "OS power throttling: the opt-out was refused");
+    // Before any other thread starts: they inherit it. AC_CPU_BOOST: auto (what the frequency governor needs), 1 (the
+    // wait polling whatever the governor), 0 (off). AC_CPU_BOOST_SPIN_US: the longest poll of one wait.
+    {
+        const char *b = cfg_get("AC_CPU_BOOST"), *us = cfg_get("AC_CPU_BOOST_SPIN_US");
+        char line[192];
+        plat_cpu_boost(b && !strcmp(b, "0") ? 0 : b && !strcmp(b, "1") ? 2 : 1,
+                       (uint64_t)(us && atoi(us) >= 0 ? atoi(us) : 1000) * 1000u, line, sizeof line);
+        rt_log("cpu: %s", line);
+    }
+    cfg = (RtConfig){.exefs = rt_default_exefs, .romfs = rt_default_romfs, .profile = rt_default_profile,
+                     .gpu = cfg_get("AC_GPU")};
+    portable_paths(&cfg);   // command-line paths below still win
+    if (cfg.gpu && strcmp(cfg.gpu, "null") && strcmp(cfg.gpu, "vulkan")) {
+        rt_logf("AC_GPU must be null or vulkan, not '%s'\n", cfg.gpu);
+        return 2;
+    }
+    const char *mode = NULL;
+    for (int i = 1; i < argc; i++) {
+        const char **path = !strcmp(argv[i], "--exefs") ? &cfg.exefs : !strcmp(argv[i], "--romfs") ? &cfg.romfs
+                          : !strcmp(argv[i], "--profile") ? &cfg.profile : NULL;
+        if (path) {
+            if (++i == argc) return usage(argv[0]);
+            *path = argv[i];
+        } else if (!strcmp(argv[i], "--seconds")) {
+            char *end;
+            if (++i == argc) return usage(argv[0]);
+            double s = strtod(argv[i], &end);
+            if (*end || !(s > 0) || s > 1e6) return usage(argv[0]);
+            cfg.seconds = s;
+        } else if (!strcmp(argv[i], "--shot")) {
+            if (++i == argc) return usage(argv[0]);
+            cfg.shot = argv[i];
+        } else if (!mode && !strncmp(argv[i], "--", 2)) {
+            mode = argv[i];
+        } else {
+            return usage(argv[0]);
+        }
+    }
+    if (cfg.shot && !cfg.seconds) return usage(argv[0]);
+    if (cfg.seconds && mode) return usage(argv[0]);
+    log_open(!mode);
+    if (!mode) {
+        cfg.boot = cfg.seconds > 0;   // --seconds starts the game like --boot, with its checkpoints
+        hostfn_count_calls((rt_trace & RT_TRACE_HOSTCALL) != 0);   // per function only for the AC_TRACE=host report
+        rt_boot();
+        return 0;
+    }
+#ifndef __PROSPERO__
+    // Command-line probes and shader preparation run on the desktop host.
+    // The PS5 title receives no terminal arguments and enters rt_boot above.
+    if (!strcmp(mode, "--selftest")) return selftest();
+    if (!strcmp(mode, "--probe-loader")) return probe_loader();
+    if (!strcmp(mode, "--probe-cfg")) return probe_cfg();
+#ifdef _WIN32
+    if (!strcmp(mode, "--probe-dpi")) return probe_dpi();   // the Win32 DPI awareness of totk.manifest
+#endif
+    if (!strcmp(mode, "--probe-mods")) return probe_mods();
+    if (!strcmp(mode, "--probe-kernel")) return probe_kernel();
+    if (!strcmp(mode, "--probe-ipc")) return probe_ipc();
+    if (!strcmp(mode, "--probe-services")) return probe_services();
+    if (!strcmp(mode, "--probe-fs")) return probe_fs();
+    if (!strcmp(mode, "--probe-gfx-abi")) return probe_gfx_abi();
+    if (!strcmp(mode, "--probe-nvn")) return probe_nvn();
+    if (!strcmp(mode, "--probe-nvn-tex")) return probe_nvn_tex();
+    if (!strcmp(mode, "--probe-window")) return probe_window();
+    if (!strcmp(mode, "--probe-shader")) return probe_shader();
+    if (!strcmp(mode, "--probe-vkmem")) return probe_vkmem();
+    if (!strcmp(mode, "--probe-vkexec")) return probe_vkexec();
+    if (!strcmp(mode, "--probe-astc")) return probe_astc();
+    if (!strcmp(mode, "--probe-vkdevice")) return probe_vkdevice();
+    if (!strcmp(mode, "--probe-xess")) return probe_xess();
+    if (!strcmp(mode, "--probe-latency")) return probe_latency();
+    if (!strcmp(mode, "--prepare-shaders")) return vk_pipeline_prepare_shaders();
+    if (!strcmp(mode, "--warm-shaders")) return vk_pipeline_warm_shaders();
+#endif
+    if (!strcmp(mode, "--boot")) { cfg.boot = 1; rt_boot(); return 0; }
+    return usage(argv[0]);
+}

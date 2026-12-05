@@ -1,0 +1,4 @@
+/* The native title converter accepts imports but no application exports. */
+{
+    local: *;
+};
