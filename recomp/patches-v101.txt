@@ -371,6 +371,14 @@ site fps60 main 91dee8 71000610 @fnz:rt_fps_duration_w16  # +0x30 duration
 site fps60 main 0d5dd4 71000508 @fnz:rt_fps_hs_w8   # +0x2024, sibling of 0d5e28
 site fps60 main 2876d4 71000508 @fnz:rt_fps_hs_w8   # +0x14d4, sibling of 28759c
 
+# Voice banks when the voice language changes. The game starts in Japanese and takes the saved language when GameData has
+# loaded; main+0x8e1a40 then raises a reload flag, main+0x8ef1e0 unloads each loaded bank, and main+0x8ef3e0 lowers the
+# flag once none is left. It tests only "loaded" (bit 2), so a vo_core.bnk still loading (bit 0 alone) is missed: the
+# flag drops, the Japanese bank stays, and its stream names do not exist in the other language's folder, so nobody
+# speaks. Bit 0 is set from the start of a load until the unload, so testing it waits for both.
+set  voicebank AC_VOICE_BANK_WAIT 1
+site voicebank main 8ef41c 37100509 37000509   # tbnz w9, #2 -> tbnz w9, #0, 8ef4bc
+
 # Full-screen movies (runtime/frame_rate.c rt_movie_*): the game's Bink player (open main+0x9BEFD0) tells the runtime
 # which open handles are full-screen movies (1280x720 or more) and when one last waited for its next frame, so a
 # cutscene with a movie keeps the 30 fps hold. Its own set, on at 30 fps too, so a movie opened before a switch to 60
